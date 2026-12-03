@@ -6,10 +6,12 @@ directories.
 """
 
 import argparse
+import gzip
 import json
 import logging
 import re
 import shutil
+import struct
 import sys
 from enum import Enum
 from pathlib import Path
@@ -71,6 +73,9 @@ class SeriesCandidate:
         stem: str,
         classification: ScanClassification,
         series_number: int,
+        description: str = "",
+        acquisition_time: str = "",
+        num_volumes: Optional[int] = None,
     ) -> None:
         """Initialize SeriesCandidate instance.
 
@@ -79,11 +84,17 @@ class SeriesCandidate:
             stem: Original file stem name.
             classification: ScanClassification object.
             series_number: DICOM series number for chronological ordering.
+            description: Series description or protocol name string.
+            acquisition_time: DICOM AcquisitionTime string.
+            num_volumes: Number of volumes for 4D functional series.
         """
         self._json_path = json_path
         self._stem = stem
         self._classification = classification
         self._series_number = series_number
+        self._description = description
+        self._acquisition_time = acquisition_time
+        self._num_volumes = num_volumes
 
     @property
     def json_path(self) -> Path:
@@ -104,6 +115,21 @@ class SeriesCandidate:
     def series_number(self) -> int:
         """Return the series number."""
         return self._series_number
+
+    @property
+    def description(self) -> str:
+        """Return the series description."""
+        return self._description
+
+    @property
+    def acquisition_time(self) -> str:
+        """Return the acquisition time."""
+        return self._acquisition_time
+
+    @property
+    def num_volumes(self) -> Optional[int]:
+        """Return the number of volumes."""
+        return self._num_volumes
 
 
 class DICOMSeriesClassifier:
@@ -132,17 +158,24 @@ class DICOMSeriesClassifier:
             )
             return {}
 
-    def extract_series_number(self, json_path: Path, stem: str) -> int:
+    def extract_series_number(
+        self,
+        json_path: Path,
+        stem: str,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> int:
         """Extract series number for deterministic chronological ordering.
 
         Args:
             json_path: Path to JSON metadata file.
             stem: Filename stem.
+            metadata: Optional pre-parsed JSON metadata dictionary.
 
         Returns:
             Extracted series number integer.
         """
-        metadata = self.read_json_metadata(json_path)
+        if metadata is None:
+            metadata = self.read_json_metadata(json_path)
         series_num = metadata.get("SeriesNumber")
         if series_num is not None:
             try:
@@ -185,9 +218,23 @@ class DICOMSeriesClassifier:
         Returns:
             BIDS suffix string or None.
         """
-        if any(key in description for key in ["t1w", "mprage", "t1_"]):
+        if any(
+            key in description
+            for key in [
+                "t1w",
+                "mprage",
+                "mp-rage",
+                "mp_rage",
+                "t1_",
+                "t1-",
+                "t1 ",
+            ]
+        ) or re.search(r"\b(?:t1|mprage)\b", description):
             return "T1w"
-        if any(key in description for key in ["t2w", "t2_spc", "t2_tse"]):
+        if any(
+            key in description
+            for key in ["t2w", "t2_spc", "t2_tse", "t2_", "t2-", "t2 "]
+        ) or re.search(r"\bt2\b", description):
             return "T2w"
         if "flair" in description:
             return "FLAIR"
@@ -207,6 +254,8 @@ class DICOMSeriesClassifier:
         if any(key in description for key in ["bold", "fmri", "ep2d_pace"]):
             return "bold"
         if "rest" in description and "dwi" not in description:
+            return "bold"
+        if re.search(r"(?:^|[_ -])task(?:$|[_ -])", description) or "task-" in description:
             return "bold"
         return None
 
@@ -249,90 +298,245 @@ class DICOMSeriesClassifier:
         Returns:
             BIDS suffix string or None.
         """
+        # Spin-echo EPI fieldmaps (blip-reversed / pepolar / topup / se_b0)
+        if any(
+            key in description
+            for key in ["pepolar", "se_b0", "se-b0", "seb0", "topup"]
+        ):
+            return "epi"
+        if "spin_echo" in description and any(
+            k in description for k in ["b0", "epi", "fmap", "reverse", "blip"]
+        ):
+            return "epi"
+
+        # Gradient echo / phase difference fieldmaps
         if "field_mapping" in description or "fmap" in description:
             if "phase" in description:
                 return "phasediff"
             if "mag" in description:
                 return "magnitude1"
+            if "epi" in description:
+                return "epi"
             return "fieldmap"
         return None
 
     def _extract_entities(
-        self, description: str, modality: BIDSModality
+        self,
+        description: str,
+        modality: BIDSModality,
+        metadata: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, str]:
-        """Extract BIDS entities such as task or direction from description.
+        """Extract BIDS entities such as task, acquisition, or direction.
 
         Args:
             description: Lowercase sequence description.
             modality: Classified BIDS modality.
+            metadata: Optional dictionary of JSON metadata sidecar.
 
         Returns:
             Dictionary of extracted entities.
         """
         entities: Dict[str, str] = {}
+        meta = metadata or {}
+
+        # Acquisition entity: check explicit acq tag first
+        acq_match = re.search(r"acq-([a-zA-Z0-9]+)", description)
+        if acq_match:
+            entities["acq"] = acq_match.group(1)
+        elif modality == BIDSModality.FMAP:
+            # Differentiate BOLD vs DWI fieldmaps
+            is_bold = any(k in description for k in ["bold", "fmri", "func"])
+            is_dwi = any(k in description for k in ["dwi", "diff", "dti"])
+            bids_guess = str(meta.get("BidsGuess", "")).lower()
+            if "dwi" in bids_guess:
+                is_dwi = True
+            if "bold" in bids_guess or "func" in bids_guess:
+                is_bold = True
+
+            if is_bold and not is_dwi:
+                entities["acq"] = "bold"
+            elif is_dwi and not is_bold:
+                entities["acq"] = "dwi"
 
         # Task entity for functional scans
         if modality == BIDSModality.FUNC:
             task_match = re.search(r"task-([a-zA-Z0-9]+)", description)
             if task_match:
                 entities["task"] = task_match.group(1)
-            elif "rest" in description:
-                entities["task"] = "rest"
             else:
-                entities["task"] = "task"
+                # Check for <name>_task or task_<name> e.g. AM_task
+                prefix_match = re.search(
+                    r"(?:task_([a-zA-Z0-9]+)|([a-zA-Z0-9]+)_task)",
+                    description,
+                )
+                if prefix_match:
+                    cand = (
+                        prefix_match.group(1) or prefix_match.group(2)
+                    )
+                    if cand.lower() not in [
+                        "bold",
+                        "fmri",
+                        "ep2d",
+                        "mri",
+                    ]:
+                        entities["task"] = cand
+                    else:
+                        entities["task"] = "task"
+                elif (
+                    "rest" in description
+                    or description.startswith("rs ")
+                    or " rs " in description
+                    or "_rs_" in description
+                ):
+                    entities["task"] = "rest"
+                else:
+                    entities["task"] = "task"
 
-        # Direction entity
-        if "dir-ap" in description or "_ap" in description:
+        # Direction entity: AP, PA, LR, RL
+        dir_match = re.search(r"dir-([a-zA-Z0-9]+)", description)
+        if dir_match:
+            entities["dir"] = dir_match.group(1).upper()
+        elif "dir-ap" in description or "_ap" in description or "dir_ap" in description:
             entities["dir"] = "AP"
-        elif "dir-pa" in description or "_pa" in description:
+        elif "dir-pa" in description or "_pa" in description or "dir_pa" in description:
             entities["dir"] = "PA"
+        elif "dir-lr" in description or "_lr" in description or "dir_lr" in description:
+            entities["dir"] = "LR"
+        elif "dir-rl" in description or "_rl" in description or "dir_rl" in description:
+            entities["dir"] = "RL"
+        else:
+            # Check BidsGuess in metadata
+            bids_guess = meta.get("BidsGuess")
+            if bids_guess:
+                guess_str = (
+                    " ".join(bids_guess)
+                    if isinstance(bids_guess, list)
+                    else str(bids_guess)
+                )
+                bg_match = re.search(r"_dir-([a-zA-Z0-9]+)", guess_str)
+                if bg_match:
+                    entities["dir"] = bg_match.group(1).upper()
+
+            # Fallback to PhaseEncodingDirection in metadata
+            if "dir" not in entities and meta.get("PhaseEncodingDirection"):
+                ped = str(meta.get("PhaseEncodingDirection")).strip().lower()
+                if ped == "j-":
+                    entities["dir"] = "AP"
+                elif ped == "j":
+                    entities["dir"] = "PA"
+                elif ped == "i-":
+                    entities["dir"] = "RL"
+                elif ped == "i":
+                    entities["dir"] = "LR"
+
+            # Fallback for pepolar tag if still unresolved
+            if "dir" not in entities:
+                if "pepolar=0" in description or "pepolar0" in description:
+                    entities["dir"] = "AP"
+                elif "pepolar=1" in description or "pepolar1" in description:
+                    entities["dir"] = "PA"
 
         return entities
 
+    def _is_discard_series(
+        self, description: str, metadata: Dict[str, Any]
+    ) -> bool:
+        """Check whether a series is a localizer or non-diagnostic scan to discard.
+
+        Parameters
+        ------------
+        description: str
+            Lowercase sequence description string.
+        metadata: Dict[str, Any]
+            Parsed JSON sidecar metadata dictionary.
+
+        Returns
+        --------
+            bool: boolean object
+                True if the series should be discarded, False otherwise.
+        """
+        if any(
+            term in description
+            for term in ("not diagnostic", "localizer", "scout", "3-plane")
+        ):
+            return True
+        bids_guess = metadata.get("BidsGuess")
+        if isinstance(bids_guess, list) and bids_guess:
+            if str(bids_guess[0]).strip().lower() == "discard":
+                return True
+        return False
+
     def classify_series(
-        self, json_path: Path, stem: str
+        self,
+        json_path: Path,
+        stem: str,
+        metadata: Optional[Dict[str, Any]] = None,
     ) -> Optional[ScanClassification]:
         """Classify a series using its JSON sidecar and filename stem.
 
-        Args:
-            json_path: Path to the JSON metadata file.
-            stem: Filename stem.
+        Parameters
+        ------------
+        json_path: Path
+            Path to the JSON metadata file.
+        stem: str
+            Filename stem.
+        metadata: Optional[Dict[str, Any]]
+            Optional pre-parsed JSON metadata dictionary. Defaults to None.
 
-        Returns:
-            ScanClassification object if successfully classified, else None.
+        Returns
+        --------
+            Optional[ScanClassification]: classification object or None
+                ScanClassification object if classified, else None.
         """
-        metadata = self.read_json_metadata(json_path)
+        if metadata is None:
+            metadata = self.read_json_metadata(json_path)
         description = self._extract_series_description(metadata, stem)
+
+        if self._is_discard_series(description, metadata):
+            self._logger.info(
+                "Non-diagnostic/discard sequence skipped: %s", stem
+            )
+            return None
 
         # 1. Check Anatomical
         anat_suffix = self._detect_anat_suffix(description)
         if anat_suffix:
-            entities = self._extract_entities(description, BIDSModality.ANAT)
+            entities = self._extract_entities(
+                description, BIDSModality.ANAT, metadata
+            )
             return ScanClassification(BIDSModality.ANAT, anat_suffix, entities)
 
-        # 2. Check Diffusion
-        dwi_suffix = self._detect_dwi_suffix(description)
-        if dwi_suffix:
-            entities = self._extract_entities(description, BIDSModality.DWI)
-            return ScanClassification(BIDSModality.DWI, dwi_suffix, entities)
-
-        # 3. Check Functional
-        func_suffix = self._detect_func_suffix(description)
-        if func_suffix:
-            entities = self._extract_entities(description, BIDSModality.FUNC)
-            return ScanClassification(BIDSModality.FUNC, func_suffix, entities)
-
-        # 4. Check MRS
-        mrs_suffix = self._detect_mrs_suffix(description)
-        if mrs_suffix:
-            entities = self._extract_entities(description, BIDSModality.MRS)
-            return ScanClassification(BIDSModality.MRS, mrs_suffix, entities)
-
-        # 5. Check Fieldmap
+        # 2. Check Fieldmap (must precede DWI & FUNC to catch pepolar/se_b0 fieldmaps with dti/fmri in description)
         fmap_suffix = self._detect_fmap_suffix(description)
         if fmap_suffix:
-            entities = self._extract_entities(description, BIDSModality.FMAP)
+            entities = self._extract_entities(
+                description, BIDSModality.FMAP, metadata
+            )
             return ScanClassification(BIDSModality.FMAP, fmap_suffix, entities)
+
+        # 3. Check Diffusion
+        dwi_suffix = self._detect_dwi_suffix(description)
+        if dwi_suffix:
+            entities = self._extract_entities(
+                description, BIDSModality.DWI, metadata
+            )
+            return ScanClassification(BIDSModality.DWI, dwi_suffix, entities)
+
+        # 4. Check Functional
+        func_suffix = self._detect_func_suffix(description)
+        if func_suffix:
+            entities = self._extract_entities(
+                description, BIDSModality.FUNC, metadata
+            )
+            return ScanClassification(BIDSModality.FUNC, func_suffix, entities)
+
+        # 5. Check MRS
+        mrs_suffix = self._detect_mrs_suffix(description)
+        if mrs_suffix:
+            entities = self._extract_entities(
+                description, BIDSModality.MRS, metadata
+            )
+            return ScanClassification(BIDSModality.MRS, mrs_suffix, entities)
 
         self._logger.info("Unclassified sequence skipped: %s", stem)
         return None
@@ -483,7 +687,176 @@ class BIDSOrganizer:
         Returns:
             Sorted list of JSON file paths.
         """
-        return sorted(input_dir.glob("*.json"))
+        sidecars = set(input_dir.glob("*.json"))
+        sidecars.update(input_dir.rglob("*.json"))
+        filtered = [
+            p
+            for p in sidecars
+            if not p.name.startswith("dataset_description")
+            and not p.name.startswith("task-")
+        ]
+        return sorted(filtered)
+
+    def _read_nifti_volumes(self, nifti_path: Path) -> Optional[int]:
+        """Read volume count (dim[4]) directly from NIfTI header.
+
+        Args:
+            nifti_path: Path to .nii or .nii.gz file.
+
+        Returns:
+            Number of 4D volumes (time points), 1 for 3D scans, or None if unreadable/not a valid NIfTI.
+        """
+        if not nifti_path.exists():
+            return None
+        try:
+            open_func = gzip.open if str(nifti_path).endswith(".gz") else open
+            with open_func(nifti_path, "rb") as file_handle:
+                hdr = file_handle.read(348)
+                if len(hdr) < 348:
+                    return None
+                sizeof_le = struct.unpack("<i", hdr[:4])[0]
+                sizeof_be = struct.unpack(">i", hdr[:4])[0]
+                if sizeof_le == 348:
+                    endian = "<"
+                elif sizeof_be == 348:
+                    endian = ">"
+                else:
+                    return None
+                dim = struct.unpack(f"{endian}8h", hdr[40:56])
+                ndim = dim[0]
+                if ndim >= 4 and dim[4] > 0:
+                    return int(dim[4])
+                return 1
+        except Exception as exc:
+            self._logger.debug(
+                "Could not parse NIfTI header from %s: %s", nifti_path, exc
+            )
+            return None
+
+    def _is_orig_candidate(self, candidate: SeriesCandidate) -> bool:
+        """Check if candidate is a secondary/un-normalized reconstruction.
+
+        Args:
+            candidate: SeriesCandidate to inspect.
+
+        Returns:
+            True if scan is an ORIG/secondary reconstruction, False otherwise.
+        """
+        desc = candidate.description.lower().strip()
+        return (
+            desc.startswith("orig ")
+            or desc.startswith("orig_")
+            or desc.startswith("orig-")
+            or desc == "orig"
+            or candidate.series_number >= 40000
+        )
+
+    def _has_primary_counterpart(
+        self, orig_cand: SeriesCandidate, candidates: List[SeriesCandidate]
+    ) -> bool:
+        """Check if an ORIG candidate has a corresponding primary normalized scan.
+
+        Args:
+            orig_cand: Candidate identified as ORIG scan.
+            candidates: Full list of candidates in the session.
+
+        Returns:
+            True if a matching primary normalized scan exists, False otherwise.
+        """
+        clean_orig_desc = re.sub(
+            r"^orig[_\s-]+", "", orig_cand.description.lower().strip()
+        )
+        for prim_cand in candidates:
+            if prim_cand is orig_cand:
+                continue
+            if (
+                prim_cand.classification.modality
+                != orig_cand.classification.modality
+            ):
+                continue
+            if (
+                prim_cand.classification.suffix
+                != orig_cand.classification.suffix
+            ):
+                continue
+            if self._is_orig_candidate(prim_cand):
+                continue
+
+            # Check GE series number offset (e.g. 40002 vs 2)
+            series_diff = orig_cand.series_number - prim_cand.series_number
+            if series_diff in (40000, 30000):
+                return True
+
+            # If both have acquisition times, matching acquisition time indicates same scan
+            if orig_cand.acquisition_time and prim_cand.acquisition_time:
+                if orig_cand.acquisition_time == prim_cand.acquisition_time:
+                    clean_prim_desc = re.sub(
+                        r"^orig[_\s-]+",
+                        "",
+                        prim_cand.description.lower().strip(),
+                    )
+                    if (
+                        clean_orig_desc == clean_prim_desc
+                        or not clean_orig_desc
+                        or not clean_prim_desc
+                    ):
+                        return True
+
+            # If acquisition time is missing, check normalized series description
+            clean_prim_desc = re.sub(
+                r"^orig[_\s-]+", "", prim_cand.description.lower().strip()
+            )
+            if clean_orig_desc and clean_orig_desc == clean_prim_desc:
+                return True
+
+        return False
+
+    def _filter_candidates(
+        self, candidates: List[SeriesCandidate], min_bold_volumes: int = 15
+    ) -> List[SeriesCandidate]:
+        """Filter out aborted BOLD scans and duplicate ORIG anatomical reconstructions.
+
+        Args:
+            candidates: List of SeriesCandidate objects.
+            min_bold_volumes: Minimum number of volumes for a BOLD scan to be kept.
+
+        Returns:
+            Filtered list of SeriesCandidate objects.
+        """
+        filtered: List[SeriesCandidate] = []
+
+        for cand in candidates:
+            # 1. Filter aborted BOLD scans
+            if (
+                cand.classification.modality == BIDSModality.FUNC
+                and cand.classification.suffix == "bold"
+                and cand.num_volumes is not None
+                and min_bold_volumes > 0
+                and cand.num_volumes < min_bold_volumes
+            ):
+                self._logger.warning(
+                    "Skipping aborted BOLD scan '%s' (series %d): %d volumes (< %d required)",
+                    cand.stem,
+                    cand.series_number,
+                    cand.num_volumes,
+                    min_bold_volumes,
+                )
+                continue
+
+            # 2. Filter duplicate ORIG anatomical/structural scans if primary exists
+            if self._is_orig_candidate(cand) and self._has_primary_counterpart(
+                cand, candidates
+            ):
+                self._logger.info(
+                    "Skipping duplicate un-normalized ORIG scan '%s' (series %d) in favor of primary scan",
+                    cand.stem,
+                    cand.series_number,
+                )
+                continue
+
+            filtered.append(cand)
+
+        return filtered
 
     def _collect_candidates(self, input_dir: Path) -> List[SeriesCandidate]:
         """Collect and classify all candidate series from JSON sidecars.
@@ -499,14 +872,37 @@ class BIDSOrganizer:
 
         for json_path in json_sidecars:
             stem = json_path.stem
-            classification = self._classifier.classify_series(json_path, stem)
+            metadata = self._classifier.read_json_metadata(json_path)
+            classification = self._classifier.classify_series(
+                json_path, stem, metadata=metadata
+            )
             if classification is not None:
                 series_num = self._classifier.extract_series_number(
-                    json_path, stem
+                    json_path, stem, metadata=metadata
                 )
+                desc = self._classifier._extract_series_description(
+                    metadata, stem
+                )
+                acq_time = str(metadata.get("AcquisitionTime", "")).strip()
+
+                num_volumes = None
+                if classification.modality == BIDSModality.FUNC:
+                    nii_gz = json_path.parent / f"{stem}.nii.gz"
+                    nii = json_path.parent / f"{stem}.nii"
+                    if nii_gz.exists():
+                        num_volumes = self._read_nifti_volumes(nii_gz)
+                    elif nii.exists():
+                        num_volumes = self._read_nifti_volumes(nii)
+
                 candidates.append(
                     SeriesCandidate(
-                        json_path, stem, classification, series_num
+                        json_path=json_path,
+                        stem=stem,
+                        classification=classification,
+                        series_number=series_num,
+                        description=desc,
+                        acquisition_time=acq_time,
+                        num_volumes=num_volumes,
                     )
                 )
 
@@ -602,6 +998,8 @@ class BIDSOrganizer:
         input_dir: Path,
         bids_root: Path,
         subject_label: str,
+        session_label: Optional[str] = None,
+        min_bold_volumes: int = 15,
     ) -> int:
         """Organize converted subject files into BIDS subject folder.
 
@@ -609,6 +1007,8 @@ class BIDSOrganizer:
             input_dir: Path to directory containing dcm2niix converted files.
             bids_root: Root directory of BIDS dataset.
             subject_label: Subject label (e.g. 'sub-001' or '001').
+            session_label: Optional session label (e.g. 'ses-01' or '01').
+            min_bold_volumes: Minimum number of volumes for a BOLD scan to be kept.
 
         Returns:
             Total count of organized files.
@@ -620,10 +1020,29 @@ class BIDSOrganizer:
         )
         subject_dir = bids_root / clean_sub
 
+        clean_ses = None
+        if session_label:
+            ses_str = str(session_label).strip()
+            if ses_str.lower().startswith("ses-"):
+                clean_ses = ses_str[4:]
+            elif ses_str.lower().startswith("ses_"):
+                clean_ses = ses_str[4:]
+            else:
+                clean_ses = ses_str
+
         candidates = self._collect_candidates(input_dir)
         if not candidates:
             self._logger.warning(
                 "No valid series candidates found in %s", input_dir
+            )
+            return 0
+
+        candidates = self._filter_candidates(
+            candidates, min_bold_volumes=min_bold_volumes
+        )
+        if not candidates:
+            self._logger.warning(
+                "No candidates remaining after filtering in %s", input_dir
             )
             return 0
 
@@ -632,27 +1051,125 @@ class BIDSOrganizer:
 
         total_transferred = 0
         for candidate in processed_candidates:
+            if clean_ses:
+                candidate.classification.entities["ses"] = clean_ses
+
             target_stem = self._filename_builder.build_bids_stem(
                 clean_sub, candidate.classification
             )
-            target_modality_dir = (
-                subject_dir / candidate.classification.modality.value
-            )
+            if clean_ses:
+                target_modality_dir = (
+                    subject_dir
+                    / f"ses-{clean_ses}"
+                    / candidate.classification.modality.value
+                )
+            else:
+                target_modality_dir = (
+                    subject_dir / candidate.classification.modality.value
+                )
 
             transferred = self._file_transfer.transfer_associated_files(
-                input_dir,
+                candidate.json_path.parent,
                 candidate.stem,
                 target_modality_dir,
                 target_stem,
             )
             total_transferred += transferred
 
+        # Populate IntendedFor in fieldmap JSON sidecars
+        self._populate_fieldmap_intended_for(subject_dir, clean_ses)
+
         self._logger.info(
-            "Finished organizing subject %s: %d files organized.",
+            "Finished organizing subject %s%s: %d files organized.",
             clean_sub,
+            f" ses-{clean_ses}" if clean_ses else "",
             total_transferred,
         )
         return total_transferred
+
+    def _populate_fieldmap_intended_for(
+        self, subject_dir: Path, session_label: Optional[str] = None
+    ) -> None:
+        """Inject IntendedFor field into fieldmap JSON sidecars.
+
+        Args:
+            subject_dir: Path to BIDS subject directory (e.g., sub-001).
+            session_label: Optional session label string without 'ses-' prefix.
+        """
+        session_dir = (
+            subject_dir / f"ses-{session_label}"
+            if session_label
+            else subject_dir
+        )
+        fmap_dir = session_dir / "fmap"
+        if not fmap_dir.exists():
+            return
+
+        func_dir = session_dir / "func"
+        func_targets: List[str] = []
+        if func_dir.exists():
+            seen_stems = set()
+            for ext in [".nii.gz", ".nii"]:
+                for nifti_file in sorted(func_dir.glob(f"*_bold{ext}")):
+                    stem = nifti_file.name.replace(".nii.gz", "").replace(".nii", "")
+                    if stem not in seen_stems:
+                        seen_stems.add(stem)
+                        rel_path = nifti_file.relative_to(subject_dir).as_posix()
+                        func_targets.append(rel_path)
+
+        dwi_dir = session_dir / "dwi"
+        dwi_targets: List[str] = []
+        if dwi_dir.exists():
+            seen_stems = set()
+            for ext in [".nii.gz", ".nii"]:
+                for nifti_file in sorted(dwi_dir.glob(f"*_dwi{ext}")):
+                    stem = nifti_file.name.replace(".nii.gz", "").replace(".nii", "")
+                    if stem not in seen_stems:
+                        seen_stems.add(stem)
+                        rel_path = nifti_file.relative_to(subject_dir).as_posix()
+                        dwi_targets.append(rel_path)
+
+        for json_file in sorted(fmap_dir.glob("*.json")):
+            try:
+                with open(json_file, "r", encoding="utf-8") as fh:
+                    meta = json.load(fh)
+            except Exception as exc:
+                self._logger.warning(
+                    "Failed to read %s for IntendedFor injection: %s",
+                    json_file,
+                    exc,
+                )
+                continue
+
+            fname = json_file.name
+            if "_acq-bold" in fname:
+                intended = func_targets
+            elif "_acq-dwi" in fname:
+                intended = dwi_targets
+            else:
+                if func_targets and not dwi_targets:
+                    intended = func_targets
+                elif dwi_targets and not func_targets:
+                    intended = dwi_targets
+                else:
+                    intended = func_targets or dwi_targets
+
+            if intended:
+                meta["IntendedFor"] = (
+                    intended[0] if len(intended) == 1 else intended
+                )
+                try:
+                    with open(json_file, "w", encoding="utf-8") as fh:
+                        json.dump(meta, fh, indent=2)
+                    self._logger.info(
+                        "Injected IntendedFor into %s -> %s",
+                        json_file.name,
+                        meta["IntendedFor"],
+                    )
+                except Exception as exc:
+                    self._logger.warning(
+                        "Failed to write %s: %s", json_file, exc
+                    )
 
 
 class BIDSOrganizerApp:
@@ -674,7 +1191,7 @@ class BIDSOrganizerApp:
         parser.add_argument(
             "--input-dir",
             type=Path,
-            required=True,
+            default=None,
             help="Directory with dcm2niix converted NIfTI/JSON files.",
         )
         parser.add_argument(
@@ -688,6 +1205,26 @@ class BIDSOrganizerApp:
             type=str,
             required=True,
             help="Subject label (e.g., 19081001 or sub-19081001).",
+        )
+        parser.add_argument(
+            "--session",
+            type=str,
+            default=None,
+            help="Optional BIDS session label (e.g., 01 or ses-01).",
+        )
+        parser.add_argument(
+            "--update-intended-for",
+            action="store_true",
+            help="Update IntendedFor in fieldmap sidecars without copying files.",
+        )
+        parser.add_argument(
+            "--min-bold-volumes",
+            type=int,
+            default=15,
+            help=(
+                "Minimum number of 4D volumes required for a BOLD series "
+                "(aborted scans with fewer volumes are ignored). Default is 15."
+            ),
         )
         parser.add_argument(
             "--output-marker",
@@ -713,7 +1250,38 @@ class BIDSOrganizerApp:
         parser = self.create_parser()
         parsed_args = parser.parse_args(args)
 
-        if not parsed_args.input_dir.exists():
+        clean_sub = (
+            parsed_args.subject
+            if parsed_args.subject.startswith("sub-")
+            else f"sub-{parsed_args.subject}"
+        )
+        clean_ses = None
+        if parsed_args.session:
+            ses_str = str(parsed_args.session).strip()
+            if ses_str.lower().startswith("ses-"):
+                clean_ses = ses_str[4:]
+            elif ses_str.lower().startswith("ses_"):
+                clean_ses = ses_str[4:]
+            else:
+                clean_ses = ses_str
+
+        subject_dir = parsed_args.bids_dir / clean_sub
+
+        if parsed_args.update_intended_for:
+            self._organizer._populate_fieldmap_intended_for(
+                subject_dir, clean_ses
+            )
+            if parsed_args.output_marker:
+                parsed_args.output_marker.parent.mkdir(
+                    parents=True, exist_ok=True
+                )
+                parsed_args.output_marker.write_text(
+                    "Updated IntendedFor.\n",
+                    encoding="utf-8",
+                )
+            return 0
+
+        if not parsed_args.input_dir or not parsed_args.input_dir.exists():
             logging.error(
                 "Input directory %s does not exist", parsed_args.input_dir
             )
@@ -725,6 +1293,8 @@ class BIDSOrganizerApp:
             parsed_args.input_dir,
             parsed_args.bids_dir,
             parsed_args.subject,
+            parsed_args.session,
+            min_bold_volumes=parsed_args.min_bold_volumes,
         )
 
         if parsed_args.output_marker:

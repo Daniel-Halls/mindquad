@@ -9,6 +9,11 @@ rule qsiprep_participant:
     input:
         bids_dataset=get_bids_dir() + "/dataset_description.json",
         bids_marker=get_bids_dir() + "/sub-{subject}/.bids_organized",
+        mriqc_marker=lambda wildcards: (
+            get_mriqc_dir() + f"/sub-{wildcards.subject}/.mriqc_complete"
+            if is_pipeline_enabled("mriqc")
+            else []
+        ),
     output:
         marker=get_qsiprep_dir() + "/sub-{subject}/.qsiprep_complete",
         report=get_qsiprep_dir() + "/sub-{subject}.html",
@@ -52,4 +57,25 @@ rule qsiprep_participant:
             --report "{output.report}" \
             --extra-args "{params.extra_args}" \
             --executable "{params.executable}"
+        """
+
+
+rule qsiprep_reorient_fsl:
+    """Reorient QSIPrep DWI outputs to FSL radiological convention (LAS+)."""
+    input:
+        marker=get_qsiprep_dir() + "/sub-{subject}/.qsiprep_complete",
+    output:
+        marker=get_qsiprep_dir() + "/sub-{subject}/.reorient_fsl_complete",
+    params:
+        python_bin=sys.executable,
+        scripts_dir=get_scripts_dir(),
+        qsiprep_dir=get_qsiprep_dir(),
+        subject="{subject}",
+    threads: 1
+    shell:
+        """
+        {params.python_bin} "{params.scripts_dir}"/reorient_fsl.py \
+            --qsiprep-dir "{params.qsiprep_dir}" \
+            --subject "{params.subject}"
+        touch "{output.marker}"
         """

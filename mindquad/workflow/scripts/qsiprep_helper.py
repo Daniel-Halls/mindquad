@@ -8,7 +8,7 @@ import subprocess
 import sys
 from enum import Enum
 from pathlib import Path
-from typing import Any, ClassVar, Dict, List, Optional, Union
+from typing import Any, ClassVar, Dict, List, Optional
 
 
 class QSIPrepDenoiseMethod(Enum):
@@ -138,21 +138,45 @@ class QSIPrepConfig:
     ) -> None:
         """Initialize QSIPrepConfig instance.
 
-        Args:
-            threads: Processing thread count (must be 1 or 2).
-            mem_mb: Memory limit in megabytes.
-            output_resolution: Isotropic voxel resolution in mm for output DWI.
-            denoise_method: DWI denoising method enum or string.
-            unringing_method: Gibbs unringing method enum or string.
-            separate_all_dwis: Whether to process DWI scans separately.
-            fs_license: Path to FreeSurfer license file.
-            do_reconall: Whether to run FreeSurfer surface reconstruction.
-            bids_filter_file: Path to custom BIDS filter JSON file.
-            extra_args: Extra CLI flags passed to QSIPrep.
-            bids_dir: Path to BIDS dataset root directory.
-            derivatives_dir: Path to derivatives directory.
-            work_dir: Path to intermediate working directory.
-            tmp_dir: Path to project-local temporary directory.
+        Parameters
+        ------------
+        threads: int
+            Processing thread count (must be 1 or 2). Defaults to 2.
+        mem_mb: int
+            Memory limit in megabytes. Defaults to 8000.
+        output_resolution: float
+            Isotropic voxel resolution in mm for output DWI. Defaults to 1.5.
+        denoise_method: Any
+            DWI denoising method enum or string. Defaults to DWIDENOISE.
+        unringing_method: Any
+            Gibbs unringing method enum or string. Defaults to MRDEGIBBS.
+        separate_all_dwis: bool
+            Whether to process DWI scans separately. Defaults to False.
+        fs_license: Optional[str]
+            Path to FreeSurfer license file. Defaults to None.
+        eddy_config: Optional[str]
+            Path to eddy_params.json file. Defaults to None.
+        do_reconall: bool
+            Whether to run FreeSurfer surface reconstruction.
+            Defaults to False.
+        bids_filter_file: Optional[str]
+            Path to custom BIDS filter JSON file. Defaults to None.
+        extra_args: str
+            Extra CLI flags passed to QSIPrep. Defaults to
+            "--skip-bids-validation --notrack".
+        bids_dir: str
+            Path to BIDS dataset root directory. Defaults to "bids".
+        derivatives_dir: str
+            Path to derivatives directory. Defaults to "derivatives".
+        work_dir: str
+            Path to intermediate working directory. Defaults to "work".
+        tmp_dir: str
+            Path to project-local temporary directory. Defaults to ".tmp".
+
+        Returns
+        --------
+            None: NoneType
+                None return value.
         """
         self._threads = threads
         self._mem_mb = mem_mb
@@ -262,7 +286,7 @@ class QSIPrepConfig:
         Raises:
             ValueError: If resource limits or configuration values are invalid.
         """
-        if False: # self._threads > 2:
+        if False:  # self._threads > 2:
             raise ValueError(
                 f"Resource constraint violation: threads ({self._threads}) "
                 "must be <= 2."
@@ -493,6 +517,41 @@ class QSIPrepPathResolver:
         filename = f"sub-{clean_sub}_space-{space}_desc-brain_mask.nii.gz"
         return self.get_subject_dir(clean_sub) / "dwi" / filename
 
+    def get_dwi_fslstd(self, subject: str, space: str = "T1w") -> Path:
+        """Return reoriented FSL standard DWI NIfTI volume path.
+
+        Parameters
+        ------------
+        subject: str
+            Subject identifier string.
+        space: str
+            Reference space name. Defaults to "T1w".
+
+        Returns
+        --------
+            Path: Path object
+                Path to reoriented FSL standard DWI NIfTI file.
+        """
+        clean_sub = subject.replace("sub-", "").strip()
+        filename = f"sub-{clean_sub}_space-{space}_desc-fslstd_dwi.nii.gz"
+        return self.get_subject_dir(clean_sub) / "dwi" / filename
+
+    def get_dwi_fsl_dir(self, subject: str) -> Path:
+        """Return FSL directory path containing standard named files.
+
+        Parameters
+        ------------
+        subject: str
+            Subject identifier string.
+
+        Returns
+        --------
+            Path: Path object
+                Path to FSL convention output directory.
+        """
+        clean_sub = subject.replace("sub-", "").strip()
+        return self.get_subject_dir(clean_sub) / "dwi" / "fsl"
+
     def get_anatomical_preproc(self, subject: str) -> Path:
         """Return preprocessed anatomical T1w volume path.
 
@@ -527,6 +586,50 @@ class QSIPrepRunner:
         """Initialize QSIPrepRunner with logger."""
         self._logger = logging.getLogger(self.__class__.__name__)
 
+    def setup_eddy_shims(self, target_dir: Path) -> Path:
+        """Create shim wrappers for eddy_cuda versions for available binaries.
+
+        QSIPrep with use_cuda hardcodes ExtendedEddy to look specifically for
+        'eddy_cuda10.2', but modern containers provide 'eddy_cuda11.0' or
+        'eddy_cuda'. This helper ensures expected eddy binary names resolve.
+
+        Args:
+            target_dir: Directory where shim executables should be placed.
+
+        Returns:
+            Path to directory containing eddy shims.
+        """
+        eddy_bin_dir = target_dir / "eddy_shims"
+        eddy_bin_dir.mkdir(parents=True, exist_ok=True)
+
+        shim_script_content = (
+            "#!/bin/bash\n"
+            "for candidate in "
+            "eddy_cuda11.0 eddy_cuda10.2 eddy_cuda10.0 eddy_cuda9.1 "
+            "eddy_cuda eddy_openmp eddy_cpu eddy; do\n"
+            '    target_bin=$(type -P "$candidate" 2>/dev/null)\n'
+            '    if [ -n "$target_bin" ] && [ "$target_bin" != "$0" ]; then\n'
+            '        exec "$target_bin" "$@"\n'
+            "    fi\n"
+            "done\n"
+            'echo "Error: No suitable eddy executable found in PATH" >&2\n'
+            "exit 127\n"
+        )
+
+        shim_names = [
+            "eddy_cuda10.2",
+            "eddy_cuda10.0",
+            "eddy_cuda9.1",
+            "eddy_cuda8.0",
+            "eddy_cuda",
+        ]
+        for shim_name in shim_names:
+            shim_path = eddy_bin_dir / shim_name
+            shim_path.write_text(shim_script_content, encoding="utf-8")
+            shim_path.chmod(0o755)
+
+        return eddy_bin_dir
+
     def prepare_environment(
         self,
         tmp_dir: Path,
@@ -551,19 +654,30 @@ class QSIPrepRunner:
         env["MKL_NUM_THREADS"] = str(threads)
         if fs_license and fs_license.strip():
             env["FS_LICENSE"] = str(fs_license).strip()
-            
+
+        eddy_shims_dir = self.setup_eddy_shims(tmp_dir)
+        env["PATH"] = f"{eddy_shims_dir}:{env.get('PATH', '')}".rstrip(":")
+        singularity_env_path = env.get("SINGULARITYENV_PREPEND_PATH", "")
+        env["SINGULARITYENV_PREPEND_PATH"] = (
+            f"{eddy_shims_dir}:{singularity_env_path}".rstrip(":")
+        )
+        apptainer_env_path = env.get("APPTAINERENV_PREPEND_PATH", "")
+        env["APPTAINERENV_PREPEND_PATH"] = (
+            f"{eddy_shims_dir}:{apptainer_env_path}".rstrip(":")
+        )
+
         # Ensure Singularity/Apptainer mounts host directories
         bind_paths = f"{tmp_dir}:/tmp,{tmp_dir}:/var/tmp"
         if "SINGULARITY_BIND" in env:
             env["SINGULARITY_BIND"] += f",{bind_paths}"
         else:
             env["SINGULARITY_BIND"] = bind_paths
-            
+
         if "APPTAINER_BIND" in env:
             env["APPTAINER_BIND"] += f",{bind_paths}"
         else:
             env["APPTAINER_BIND"] = bind_paths
-            
+
         return env
 
     def ensure_report_file(
@@ -629,27 +743,53 @@ class QSIPrepRunner:
     ) -> int:
         """Execute QSIPrep pipeline for a single participant.
 
-        Args:
-            bids_dir: Path to BIDS dataset root directory.
-            output_dir: Path to QSIPrep derivatives output directory.
-            subject: Subject label string.
-            work_dir: Path to intermediate working directory.
-            tmp_dir: Path to temporary directory.
-            threads: Number of processing threads (max 2).
-            mem_mb: Memory allocation in MB.
-            output_resolution: Isotropic voxel resolution in mm for output DWI.
-            denoise_method: Denoising method enum or string.
-            unringing_method: Gibbs unringing method.
-            separate_all_dwis: Process each DWI independently.
-            fs_license: FreeSurfer license file path.
-            do_reconall: Run FreeSurfer surface reconstruction flag.
-            bids_filter_file: BIDS query filter file path.
-            extra_args: Extra command line flags.
-            marker_path: Optional marker file path touched upon completion.
-            report_path: Optional destination path for HTML report.
+        Parameters
+        ------------
+        bids_dir: Path
+            Path to BIDS dataset root directory.
+        output_dir: Path
+            Path to QSIPrep derivatives output directory.
+        subject: str
+            Subject label string.
+        work_dir: Path
+            Path to intermediate working directory.
+        tmp_dir: Path
+            Path to temporary directory.
+        threads: int
+            Number of processing threads. Defaults to 2.
+        mem_mb: int
+            Memory allocation in MB. Defaults to 8000.
+        output_resolution: float
+            Isotropic voxel resolution in mm for output DWI. Defaults to 1.5.
+        denoise_method: Any
+            Denoising method enum or string. Defaults to DWIDENOISE.
+        unringing_method: Any
+            Gibbs unringing method. Defaults to MRDEGIBBS.
+        separate_all_dwis: bool
+            Process each DWI independently. Defaults to False.
+        fs_license: Optional[str]
+            FreeSurfer license file path. Defaults to None.
+        eddy_config: Optional[str]
+            Eddy parameters JSON file path. Defaults to None.
+        do_reconall: bool
+            Run FreeSurfer surface reconstruction flag. Defaults to False.
+        bids_filter_file: Optional[str]
+            BIDS query filter file path. Defaults to None.
+        extra_args: str
+            Extra command line flags. Defaults to
+            "--skip-bids-validation --notrack".
+        marker_path: Optional[Path]
+            Optional marker file path touched upon completion.
+            Defaults to None.
+        report_path: Optional[Path]
+            Optional destination path for HTML report. Defaults to None.
+        executable: str
+            QSIPrep executable string or path. Defaults to "qsiprep".
 
-        Returns:
-            Process exit status code integer.
+        Returns
+        --------
+            int: integer object
+                Process exit status code integer.
         """
         config = QSIPrepConfig(
             threads=threads,
@@ -678,22 +818,38 @@ class QSIPrepRunner:
         env = self.prepare_environment(tmp_dir, threads, fs_license)
 
         self._logger.info("Executing QSIPrep command: %s", " ".join(cmd))
-        # Dynamically inject root mounts for wrapper-based singularity containers
-        def get_root_mount(path: str) -> str:
-            p = Path(path).resolve()
-            return f"/{p.parts[1]}" if len(p.parts) > 1 else ""
-            
-        roots = set()
-        for p in [bids_dir, output_dir, work_dir, fs_license, eddy_config]:
-            if p:
-                r = get_root_mount(str(p))
-                if r:
-                    roots.add(f"{r}:{r}")
-                    
-        if roots:
-            root_binds = ",".join(roots)
-            for k in ["SINGULARITY_BIND", "APPTAINER_BIND"]:
-                env[k] = f"{root_binds},{env[k]}" if k in env else root_binds
+
+        # Dynamically inject root mounts for container execution
+        def get_root_mount(mount_target: str) -> str:
+            resolved_path = Path(mount_target).resolve()
+            if len(resolved_path.parts) > 1:
+                return f"/{resolved_path.parts[1]}"
+            return ""
+
+        root_mounts = set()
+        candidate_paths = [
+            bids_dir,
+            output_dir,
+            work_dir,
+            tmp_dir,
+            tmp_dir / "eddy_shims",
+            fs_license,
+            eddy_config,
+        ]
+        for candidate_path in candidate_paths:
+            if candidate_path:
+                root_prefix = get_root_mount(str(candidate_path))
+                if root_prefix:
+                    root_mounts.add(f"{root_prefix}:{root_prefix}")
+
+        if root_mounts:
+            root_bind_string = ",".join(sorted(root_mounts))
+            for env_var_name in ["SINGULARITY_BIND", "APPTAINER_BIND"]:
+                if env_var_name in env:
+                    current_bind = env[env_var_name]
+                    env[env_var_name] = f"{root_bind_string},{current_bind}"
+                else:
+                    env[env_var_name] = root_bind_string
 
         result = subprocess.run(cmd, env=env, check=False)
 
@@ -703,6 +859,31 @@ class QSIPrepRunner:
                 result.returncode,
             )
             return result.returncode
+
+        try:
+            try:
+                from mindquad.workflow.scripts.reorient_fsl import (
+                    FSLReorienter,
+                )
+            except ImportError:
+                from reorient_fsl import FSLReorienter
+            reorienter = FSLReorienter()
+            reorienter.reorient_subject(output_dir, subject)
+            clean_sub = subject.replace("sub-", "").strip()
+            reorient_marker = (
+                output_dir / f"sub-{clean_sub}" / ".reorient_fsl_complete"
+            )
+            reorient_marker.parent.mkdir(parents=True, exist_ok=True)
+            reorient_marker.write_text(
+                "FSL reorientation complete\n", encoding="utf-8"
+            )
+            self._logger.info(
+                "Successfully generated FSL-convention outputs for %s", subject
+            )
+        except Exception as err:
+            self._logger.warning(
+                "FSL reorientation skipped or encountered error: %s", err
+            )
 
         if marker_path is not None:
             marker_path.parent.mkdir(parents=True, exist_ok=True)
