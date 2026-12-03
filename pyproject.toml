@@ -19,7 +19,6 @@ dependencies = [
     "scipy>=1.5.0",
     "pyyaml>=5.4.0",
     "mriqc>=23.1.0",
-    "qsiprep>=0.20.0",
     "setuptools",
     "snakemake-executor-plugin-cluster-generic>=1.0.0"
 ]
@@ -33,4 +32,3 @@ dev = [
 
 [project.scripts]
 mindquad = "mindquad.cli:main"
-reorient_fsl = "mindquad.workflow.scripts.reorient_fsl:main"

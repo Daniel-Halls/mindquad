@@ -225,5 +225,6 @@ AGENTS.md
 work/
 bids/
 derivatives/
+logs/
 *.code-workspace
 mindquad.code-workspace
