@@ -103,18 +103,36 @@ set-resources:
     mem_mb: 32000
     time: "24:00:00"
 
-  # QSIPrep: Diffusion MRI preprocessing (GPU recommended for eddy_cuda)
-  qsiprep_participant:
-    partition: "gpu"         # GPU partition recommended for eddy current correction
-    mem_mb: 32000
-    time: "12:00:00"
+  # BRC dMRI Part 1: Data copy, optional MP-PCA/unringing, and TOPUP (CPU)
+  brc_dmri_part1:
+    partition: "standard"
+    mem_mb: 30000
+    time: "03:00:00"
+
+  # BRC dMRI Part 2: Eddy current/motion correction and eddy_quad QC (GPU)
+  brc_dmri_part2:
+    partition: "gpu"
+    mem_mb: 60000
+    time: "06:00:00"
     gres: "--gres=gpu:1"
 
-  # QSIPrep FSL Reorientation: Convert QSIPrep outputs to FSL standard (LAS+)
-  qsiprep_reorient_fsl:
+  # BRC dMRI Part 3: Eddy post-processing and DTI fitting (CPU)
+  brc_dmri_part3:
     partition: "standard"
-    mem_mb: 8000
-    time: "00:30:00"
+    mem_mb: 20000
+    time: "04:00:00"
+
+  # BRC dMRI Structural Bridge: FastSurfer/SynthSeg masks + FLIRT/FNIRT T1-to-MNI warps (CPU)
+  brc_dmri_struct_bridge:
+    partition: "standard"
+    mem_mb: 16000
+    time: "02:00:00"
+
+  # BRC dMRI Part 4: Diffusion-to-T1w BBR and MNI152 non-linear registration (CPU)
+  brc_dmri_part4:
+    partition: "standard"
+    mem_mb: 20000
+    time: "04:00:00"
 
   # MRIQC: Automated Quality Control
   mriqc_participant:

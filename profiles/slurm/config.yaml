@@ -35,7 +35,7 @@ printshellcmds: true
 
 default-resources:
   - account=""              # Optional: e.g. "--account=my_project" (leave blank if not needed)
-  - qos=""                  # Optional: e.g. "--qos=my_qos" (leave blank if not needed)
+  - qos="--qos=img"         # Required for imgcomputeq / imgvoltaq / imgampereq partitions
   - partition="standard"     # Default SLURM partition / queue name
   - mem_mb=8000
   - time="02:00:00"
@@ -53,16 +53,31 @@ set-resources:
     mem_mb: 32000
     time: "24:00:00"
 
-  qsiprep_participant:
-    partition: "imgampereq"
-    mem_mb: 32000
-    time: "12:00:00"
+  brc_dmri_part1:
+    partition: "imgcomputeq"
+    mem_mb: 30000
+    time: "03:00:00"
+
+  brc_dmri_part2:
+    partition: "imgvoltaq"
+    mem_mb: 60000
+    time: "06:00:00"
     gres: "--gres=gpu:1"
 
-  qsiprep_reorient_fsl:
+  brc_dmri_part3:
     partition: "imgcomputeq"
-    mem_mb: 8000
-    time: "00:30:00"
+    mem_mb: 20000
+    time: "04:00:00"
+
+  brc_dmri_struct_bridge:
+    partition: "imgcomputeq"
+    mem_mb: 16000
+    time: "02:00:00"
+
+  brc_dmri_part4:
+    partition: "imgcomputeq"
+    mem_mb: 20000
+    time: "04:00:00"
 
   mriqc_participant:
     partition: "imgcomputeq"
@@ -102,5 +117,4 @@ set-resources:
   organize_bids_subject:
     partition: "imgcomputeq"
     mem_mb: 4000
-    time: "00:30:00"
     time: "00:30:00"

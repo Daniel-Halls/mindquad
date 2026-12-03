@@ -97,17 +97,31 @@ fmriprep:
   fs_subjects_dir: "derivatives/fastsurfer"
   args: "--skip-bids-validation --notrack"
 
-qsiprep:
-  load: ""
-  # e.g., load: "/path/to/qsiprep.sif"
+brc_dmri:
+  load: "extension/imaging brc-pipelines-img/1.7.7"
   threads: 4
-  mem_mb: 8000
-  output_resolution: 1.5
-  denoise_method: "dwidenoise"
-  unringing_method: "mrdegibbs"
-  separate_all_dwis: false
-  fs_license: "/path/to/freesurfer/license.txt"
-  args: "--skip-bids-validation --notrack"
+  # Optional overrides (auto-detected from BIDS JSON sidecars when left empty)
+  echospacing: ""
+  pe_dir: ""            # 1 for LR/RL, 2 for AP/PA
+  p_im: 1               # In-plane parallel imaging factor (1 when using BIDS EffectiveEchoSpacing)
+  cm_flag: 2            # 2=all uncombined (default), 1=combine matched pairs, 0=combined + single
+  b0dist: 150           # Minimum spacing in volumes between extracted b0 images
+  b0maxbval: 50         # Maximum b-value classified as b0
+  dtimaxshell: 1500     # Maximum b-value shell used for DTI fitting
+  mppca: false          # Perform MP-PCA denoising
+  unring: false         # Perform Gibbs ringing removal (mrdegibbs)
+  qc: true              # Run eddy_quad quality control
+  slice2vol: false      # Enable slice-to-volume motion correction in eddy
+  movebysusceptibility: false  # Estimate move-by-susceptibility in eddy
+  hires: false          # Use high-resolution BET threshold settings
+  use_topup: ""         # Optional path to precomputed topup directory
+  brc_dir: ""           # Optional path override for BRC_pipeline root (uses $BRC_DMRI_SCR by default)
+  # Optional BRC Part 4 diffusion-to-T1/MNI registration via lightweight structural bridge
+  reg: false            # Set true to run structural bridge + BRC diff_reg.sh (Part 4)
+  struct_source: "fastsurfer"  # "fastsurfer" (reuses Mindquad FastSurfer) or "synthseg" (runs mri_synthseg --parc)
+  synthseg_load: "extension/imaging freesurfer-img/7.4.1"  # Module providing mri_synthseg when struct_source="synthseg"
+  synthseg_fast: true   # Pass --fast to mri_synthseg for ~2x faster CPU inference
+  reg_dof: 6            # Degrees of freedom for BBR/FLIRT diffusion-to-T1 registration (6, 7, 9, or 12)
 
 coregistration:
   tool: "dipy"

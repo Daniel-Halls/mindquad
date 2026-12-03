@@ -59,7 +59,7 @@ def is_pipeline_enabled(name: str) -> bool:
     """Check if a pipeline module is enabled in configuration.
 
     Args:
-        name: Module name (e.g., 'mriqc', 'fastsurfer', 'fmriprep', 'qsiprep', 'mrs', 'hcp').
+        name: Module name (e.g., 'mriqc', 'fastsurfer', 'fmriprep', 'brc_dmri', 'mrs', 'hcp').
 
     Returns:
         bool: True if module is enabled (defaults to True unless explicitly disabled).
@@ -269,7 +269,6 @@ def get_fastsurfer_license() -> str:
         configured_license = (
             config.get("fs_license")
             or (config.get("fmriprep") or {}).get("fs_license")
-            or (config.get("qsiprep") or {}).get("fs_license")
             or ""
         )
     return str(configured_license)
@@ -393,89 +392,146 @@ def get_fmriprep_extra_args() -> str:
     return str((config.get("fmriprep") or {}).get("args", default_args))
 
 
-def get_qsiprep_dir() -> str:
-    """Return the QSIPrep derivatives output directory path."""
-    return str(Path(get_derivatives_dir()) / "qsiprep")
+def get_brc_dmri_dir() -> str:
+    """Return the BRC dMRI derivatives output directory path."""
+    return str(Path(get_derivatives_dir()) / "brc_dmri")
 
 
-def get_qsiprep_threads() -> int:
-    """Return configured QSIPrep thread count capped at 2."""
-    configured_threads = int((config.get("qsiprep") or {}).get("threads", 2))
-    return configured_threads
+def get_brc_dmri_threads() -> int:
+    """Return configured BRC dMRI thread count."""
+    default_threads = int(config.get("threads", 2))
+    return int((config.get("brc_dmri") or {}).get("threads", default_threads))
 
 
-def get_qsiprep_mem_mb() -> int:
-    """Return configured QSIPrep memory limit in MB."""
-    return int((config.get("qsiprep") or {}).get("mem_mb", 8000))
+def get_brc_dmri_echospacing() -> str:
+    """Return optional echo spacing override in seconds for BRC dMRI."""
+    val = (config.get("brc_dmri") or {}).get("echospacing", "")
+    return "" if val is None else str(val)
 
 
-def get_qsiprep_output_resolution() -> str:
-    """Return configured QSIPrep output DWI resolution."""
-    return str((config.get("qsiprep") or {}).get("output_resolution", "1.5"))
+def get_brc_dmri_pe_dir() -> str:
+    """Return optional phase encoding axis override for BRC dMRI."""
+    val = (config.get("brc_dmri") or {}).get("pe_dir", "")
+    return "" if val is None else str(val)
 
 
-def get_qsiprep_denoise_method() -> str:
-    """Return configured QSIPrep DWI denoising method."""
-    return str((config.get("qsiprep") or {}).get("denoise_method", "dwidenoise"))
+def get_brc_dmri_p_im() -> int:
+    """Return configured in-plane parallel imaging factor for BRC dMRI."""
+    return int((config.get("brc_dmri") or {}).get("p_im", 1))
 
 
-def get_qsiprep_unringing_method() -> str:
-    """Return configured QSIPrep Gibbs unringing method."""
-    return str((config.get("qsiprep") or {}).get("unringing_method", "mrdegibbs"))
+def get_brc_dmri_cm_flag() -> int:
+    """Return configured CombineMatchedFlag for BRC dMRI eddy postproc."""
+    return int((config.get("brc_dmri") or {}).get("cm_flag", 2))
 
 
-def get_qsiprep_separate_all_dwis() -> bool:
-    """Return True if QSIPrep should process DWI runs separately."""
-    return bool((config.get("qsiprep") or {}).get("separate_all_dwis", False))
+def get_brc_dmri_b0dist() -> int:
+    """Return minimum volume spacing between extracted b0 volumes."""
+    return int((config.get("brc_dmri") or {}).get("b0dist", 150))
 
 
-def get_qsiprep_fs_subjects_dir() -> str:
-    """Return FreeSurfer/FastSurfer subjects directory for QSIPrep."""
-    fs_dir = (config.get("qsiprep") or {}).get("fs_subjects_dir", get_fastsurfer_dir())
-    if not __import__("pathlib").Path(fs_dir).is_absolute():
-        fs_dir = str(__import__("pathlib").Path(get_output_dir()) / fs_dir)
-    return str(__import__("pathlib").Path(fs_dir).resolve())
+def get_brc_dmri_b0maxbval() -> int:
+    """Return maximum b-value threshold classified as b0."""
+    return int((config.get("brc_dmri") or {}).get("b0maxbval", 50))
 
 
-def get_qsiprep_fs_license() -> str:
-    """Return FreeSurfer license file path for QSIPrep."""
-    return str(
-        (config.get("qsiprep") or {}).get("fs_license", get_fastsurfer_license())
+def get_brc_dmri_dtimaxshell() -> int:
+    """Return maximum b-value shell used for DTI fitting."""
+    return int((config.get("brc_dmri") or {}).get("dtimaxshell", 1500))
+
+
+def get_brc_dmri_mppca() -> str:
+    """Return whether MP-PCA denoising is enabled ('true' or 'false')."""
+    enabled = bool((config.get("brc_dmri") or {}).get("mppca", False))
+    return "true" if enabled else "false"
+
+
+def get_brc_dmri_unring() -> str:
+    """Return whether Gibbs unringing is enabled ('true' or 'false')."""
+    enabled = bool((config.get("brc_dmri") or {}).get("unring", False))
+    return "true" if enabled else "false"
+
+
+def get_brc_dmri_qc() -> str:
+    """Return whether eddy_quad QC is enabled ('true' or 'false')."""
+    enabled = bool((config.get("brc_dmri") or {}).get("qc", True))
+    return "true" if enabled else "false"
+
+
+def get_brc_dmri_slice2vol() -> str:
+    """Return whether slice-to-volume motion correction is enabled."""
+    enabled = bool((config.get("brc_dmri") or {}).get("slice2vol", False))
+    return "true" if enabled else "false"
+
+
+def get_brc_dmri_movebysusceptibility() -> str:
+    """Return whether move-by-susceptibility estimation is enabled."""
+    enabled = bool(
+        (config.get("brc_dmri") or {}).get("movebysusceptibility", False)
     )
+    return "true" if enabled else "false"
 
 
-def get_qsiprep_eddy_config() -> str:
-    """Return path to QSIPrep eddy parameters JSON file."""
-    # First check if explicitly defined in config
-    configured = (config.get("qsiprep") or {}).get("eddy_config")
-    if configured:
-        return str(configured)
-    
-    # Otherwise try to locate it in the workflow config_files directory
-    default_path = Path(workflow.basedir) / "config_files" / "eddy_params.json"
-    if default_path.exists():
-        return str(default_path)
-    return ""
+def get_brc_dmri_hires() -> str:
+    """Return whether high-resolution processing mode is enabled."""
+    enabled = bool((config.get("brc_dmri") or {}).get("hires", False))
+    return "true" if enabled else "false"
 
 
-def get_qsiprep_extra_args() -> str:
-    """Return extra CLI flags for QSIPrep from configuration."""
-    default_args = "--skip-bids-validation --notrack"
-    return str((config.get("qsiprep") or {}).get("args", default_args))
+def get_brc_dmri_use_topup() -> str:
+    """Return optional path to precomputed topup directory."""
+    val = (config.get("brc_dmri") or {}).get("use_topup", "")
+    return "" if val is None else str(val)
 
 
-def is_qsiprep_reorient_enabled() -> bool:
-    """Check if automatic FSL reorientation of QSIPrep outputs is enabled.
+def get_brc_dmri_brc_dir() -> str:
+    """Return optional BRC_pipeline installation root directory override."""
+    val = (config.get("brc_dmri") or {}).get("brc_dir", "")
+    return "" if val is None else str(val)
 
-    Returns
-    --------
-        bool: boolean object
-            True if QSIPrep reorientation is enabled, False otherwise.
-    """
-    if not is_pipeline_enabled("qsiprep"):
+
+def is_brc_dmri_reg_enabled() -> bool:
+    """Return True if BRC Part 4 diffusion-to-T1/MNI registration is enabled."""
+    if not is_pipeline_enabled("brc_dmri"):
         return False
-    qsiprep_cfg = config.get("qsiprep") or {}
-    return bool(qsiprep_cfg.get("reorient_fsl", True))
+    return bool((config.get("brc_dmri") or {}).get("reg", False))
+
+
+def get_brc_dmri_struct_source() -> str:
+    """Return structural bridge source ('fastsurfer' or 'synthseg')."""
+    raw = str(
+        (config.get("brc_dmri") or {}).get("struct_source", "fastsurfer")
+    ).strip().lower()
+    if raw == "fastsurfer" and not is_pipeline_enabled("fastsurfer"):
+        return "synthseg"
+    return raw
+
+
+def get_brc_dmri_synthseg_fast() -> str:
+    """Return whether SynthSeg --fast flag is enabled ('true' or 'false')."""
+    enabled = bool((config.get("brc_dmri") or {}).get("synthseg_fast", True))
+    return "true" if enabled else "false"
+
+
+def get_brc_dmri_reg_dof() -> int:
+    """Return configured FLIRT/BBR degrees of freedom for diff_reg.sh."""
+    return int((config.get("brc_dmri") or {}).get("reg_dof", 6))
+
+
+def get_brc_dmri_synthseg_env_cmd() -> str:
+    """Return optional module load command for mri_synthseg."""
+    if get_brc_dmri_struct_source() != "synthseg":
+        return "true;"
+    load_val = (config.get("brc_dmri") or {}).get(
+        "synthseg_load", "extension/imaging freesurfer-img/7.4.1"
+    )
+    if not load_val:
+        return "true;"
+    modules = str(load_val).strip().split()
+    if not modules:
+        return "true;"
+    cmds = [f"module load {mod} 2>/dev/null || true" for mod in modules]
+    return "set +u; " + "; ".join(cmds) + "; set -u;"
 
 
 def get_coregistration_dir() -> str:
@@ -846,14 +902,10 @@ def get_tool_executable(tool_name: str, default_bin: str) -> str:
             bids_dir = Path(get_bids_dir()).resolve()
 
             mount_paths = [str(out_dir), str(bids_dir)]
-            if tool_name == "qsiprep":
-                mount_paths.append(get_qsiprep_eddy_config())
-                mount_paths.append(str(Path(get_tmp_dir()).resolve()))
 
             binds = get_root_mounts(*mount_paths)
             bind_arg = f"-B {binds}" if binds else ""
-            nv_arg = " --nv" if tool_name == "qsiprep" else ""
-            return f"{engine_cmd} run --cleanenv{nv_arg} {bind_arg} {target_path}"
+            return f"{engine_cmd} run --cleanenv {bind_arg} {target_path}"
         elif target_path.endswith(".sh") or Path(target_path).is_file():
             return target_path
 

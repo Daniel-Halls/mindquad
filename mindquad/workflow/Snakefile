@@ -12,7 +12,7 @@ include: "rules/bids_setup.smk"
 include: "rules/mriqc.smk"
 include: "rules/fastsurfer.smk"
 include: "rules/fmriprep.smk"
-include: "rules/qsiprep.smk"
+include: "rules/brc_dmri.smk"
 include: "rules/coregistration.smk"
 include: "rules/hcp_postfreesurfer.smk"
 include: "rules/mrs.smk"
@@ -85,16 +85,16 @@ def get_dynamic_targets(wildcards):
             )
             targets.append(f"{get_fmriprep_dir()}/sub-{subject_label}.html")
 
-        # If subject has DWI data, QSIPrep runs in parallel with FastSurfer
-        if has_dwi and has_anat and is_pipeline_enabled("qsiprep"):
+        # If subject has DWI data, BRC dMRI runs in parallel with FastSurfer
+        if has_dwi and is_pipeline_enabled("brc_dmri"):
             targets.append(
-                f"{get_qsiprep_dir()}/sub-{subject_label}/.qsiprep_complete"
+                f"{get_brc_dmri_dir()}/sub-{subject_label}/.brc_dmri_complete"
             )
-            targets.append(f"{get_qsiprep_dir()}/sub-{subject_label}.html")
-            if is_qsiprep_reorient_enabled():
+            targets.append(f"{get_brc_dmri_dir()}/sub-{subject_label}.html")
+            if has_anat and is_brc_dmri_reg_enabled():
                 targets.append(
-                    f"{get_qsiprep_dir()}/sub-{subject_label}/"
-                    ".reorient_fsl_complete"
+                    f"{get_brc_dmri_dir()}/sub-{subject_label}/"
+                    ".brc_dmri_reg_complete"
                 )
 
         # If subject has T2w or FLAIR data, HCP PostFreeSurfer runs
